@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - Dockerfile
+      - LICENSE
+      - NOTICE.md
       - .github/workflows/docker-publish.yml
 
   workflow_dispatch:
