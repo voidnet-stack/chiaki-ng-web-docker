@@ -65,11 +65,6 @@ jobs:
           grep -iq '^Cross-Origin-Opener-Policy: same-origin' headers.txt
           grep -iq '^Cross-Origin-Embedder-Policy: require-corp' headers.txt
 
-          cat headers.txt
-
-          grep -iq '^Cross-Origin-Opener-Policy: same-origin' headers.txt
-          grep -iq '^Cross-Origin-Embedder-Policy: require-corp' headers.txt
-
       - name: Test WebAssembly endpoint
         run: |
           curl --fail -sS \
@@ -81,6 +76,28 @@ jobs:
 
           grep -iq '^Content-Type: application/wasm' wasm-headers.txt
           test -s chiaki.wasm
+
+      - name: Validate corresponding source archive
+        run: |
+          docker cp \
+            chiaki-test:/usr/share/chiaki/source.tar.gz \
+            chiaki-source.tar.gz
+
+          gzip -t chiaki-source.tar.gz
+
+          tar -tzf chiaki-source.tar.gz > source-files.txt
+
+          grep -Fx 'app/LICENSE' source-files.txt
+          grep -Fx 'app/CMakeLists.txt' source-files.txt
+          grep -Fx 'app/scripts/build-wasm.sh' source-files.txt
+          grep -Fx 'packaging/Dockerfile' source-files.txt
+          grep -Fx 'packaging/UPSTREAM_REVISION' source-files.txt
+
+          echo "Source archive size:"
+          du -h chiaki-source.tar.gz
+
+          echo "Container image size:"
+          docker image ls chiaki-ng-web:test
 
       - name: Display container logs
         if: always()
