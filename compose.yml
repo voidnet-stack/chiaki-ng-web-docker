@@ -1,0 +1,32 @@
+services:
+  chiaki:
+    image: ghcr.io/voidnet-stack/chiaki-ng-web-docker:latest
+    container_name: chiaki
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:${CHIAKI_PORT:-8080}:8080"
+
+    environment:
+      TZ: ${TZ:-UTC}
+      CHIAKI_WASM_PORT: 8080
+      CHIAKI_WASM_BIND: 0.0.0.0
+      CHIAKI_WASM_LAN_HTTPS: "false"
+      CHIAKI_DB_DIR: /data
+      CHIAKI_DB_NAME: chiaki.sqlite
+      CHIAKI_AUTH_ENABLED: "true"
+      CHIAKI_AUTH_ALLOW_REGISTER: "false"
+      CHIAKI_ADMIN_USER: ${CHIAKI_ADMIN_USER:-admin}
+      CHIAKI_ADMIN_EMAIL: ${CHIAKI_ADMIN_EMAIL}
+      CHIAKI_ADMIN_PASSWORD: ${CHIAKI_ADMIN_PASSWORD:?Set admin password}
+      CHIAKI_SESSION_SECRET: ${CHIAKI_SESSION_SECRET:?Set session secret}
+      CHIAKI_PUBLIC_ORIGIN: ${CHIAKI_PUBLIC_ORIGIN:-http://localhost:8080}
+      CHIAKI_TRUST_PROXY: auto
+      CHIAKI_DISCOVERY_ENABLED: "true"
+      CHIAKI_RELAY_ALLOW_WAN: "false"
+
+    volumes:
+      - chiaki-data:/data
+
+volumes:
+  chiaki-data:
