@@ -40,17 +40,28 @@ jobs:
           docker run -d \
             --name chiaki-test \
             -p 127.0.0.1:8085:8080 \
+            -e CHIAKI_WASM_PORT=8080 \
+            -e CHIAKI_WASM_BIND=0.0.0.0 \
+            -e CHIAKI_WASM_LAN_HTTPS=false \
             -e CHIAKI_AUTH_ENABLED=false \
             chiaki-ng-web:test
 
       - name: Test HTTP endpoint
         run: |
-          curl --fail --retry 15 \
+          curl --fail \
+            --retry 15 \
+            --retry-all-errors \
             --retry-delay 2 \
-            --retry-connrefused \
+            --connect-timeout 5 \
+            --max-time 10 \
             -sS -D headers.txt \
             -o /dev/null \
             http://127.0.0.1:8085/
+
+          cat headers.txt
+
+          grep -iq '^Cross-Origin-Opener-Policy: same-origin' headers.txt
+          grep -iq '^Cross-Origin-Embedder-Policy: require-corp' headers.txt
 
           cat headers.txt
 
