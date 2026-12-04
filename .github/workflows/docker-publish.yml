@@ -1,0 +1,78 @@
+name: Docker Build and Test
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - .github/workflows/docker-publish.yml
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: chiaki-ng-web:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start test container
+        run: |
+          docker run -d \
+            --name chiaki-test \
+            -p 127.0.0.1:8085:8080 \
+            -e CHIAKI_AUTH_ENABLED=false \
+            chiaki-ng-web:test
+
+      - name: Test HTTP endpoint
+        run: |
+          curl --fail --retry 15 \
+            --retry-delay 2 \
+            --retry-connrefused \
+            -sS -D headers.txt \
+            -o /dev/null \
+            http://127.0.0.1:8085/
+
+          cat headers.txt
+
+          grep -iq '^Cross-Origin-Opener-Policy: same-origin' headers.txt
+          grep -iq '^Cross-Origin-Embedder-Policy: require-corp' headers.txt
+
+      - name: Test WebAssembly endpoint
+        run: |
+          curl --fail -sS \
+            -D wasm-headers.txt \
+            -o chiaki.wasm \
+            http://127.0.0.1:8085/chiaki.wasm
+
+          cat wasm-headers.txt
+
+          grep -iq '^Content-Type: application/wasm' wasm-headers.txt
+          test -s chiaki.wasm
+
+      - name: Display container logs
+        if: always()
+        run: docker logs chiaki-test || true
+
+      - name: Remove test container
+        if: always()
+        run: docker rm -f chiaki-test || true
