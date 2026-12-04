@@ -1,6 +1,8 @@
+ARG CHIAKI_REF=70669b47a16376768001db229e3e8c3baf3e5238
+
 FROM emscripten/emsdk:latest AS builder
 
-ARG CHIAKI_REF=70669b47a16376768001db229e3e8c3baf3e5238
+ARG CHIAKI_REF
 
 RUN apt-get update && apt-get install -y \
     git \
@@ -24,6 +26,15 @@ RUN git clone \
 RUN chmod +x scripts/build-wasm.sh \
     && ./scripts/build-wasm.sh
 
+# Package corresponding source and build instructions
+COPY Dockerfile LICENSE NOTICE.md /packaging/
+
+RUN printf '%s\n' "${CHIAKI_REF}" > /packaging/UPSTREAM_REVISION \
+    && tar \
+        --exclude='.git' \
+        -czf /tmp/chiaki-source.tar.gz \
+        -C / app packaging
+
 FROM node:22-bookworm-slim
 
 ARG CHIAKI_REF
@@ -36,13 +47,20 @@ LABEL io.voidnet.chiaki.upstream.revision="${CHIAKI_REF}"
 
 WORKDIR /app
 
+# Application files
 COPY --from=builder /app/build-wasm/wasm ./build-wasm/wasm
 COPY --from=builder /app/wasm/www ./wasm/www
 COPY --from=builder /app/wasm/proxy ./wasm/proxy
 
+# Upstream licences
 COPY --from=builder /app/LICENSE /licenses/LICENSE
 COPY --from=builder /app/COPYING /licenses/COPYING
 COPY --from=builder /app/LICENSES /licenses/upstream
+
+# Packaging attribution and corresponding source
+COPY NOTICE.md /licenses/NOTICE.md
+COPY --from=builder /tmp/chiaki-source.tar.gz \
+    /usr/share/chiaki/source.tar.gz
 
 ENV NODE_ENV=production
 ENV CHIAKI_WASM_PORT=8080
