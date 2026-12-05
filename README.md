@@ -217,6 +217,35 @@ Please report Docker packaging issues to this repository
 and application-specific issues to the appropriate upstream
 project.
 
+## Corresponding Source
+
+Each published container image includes a compressed archive
+of the corresponding application source, upstream dependencies,
+build-time modifications and Docker packaging instructions.
+
+The archive is located at:
+
+`/usr/share/chiaki/source.tar.gz`
+
+To retrieve it without starting the application:
+
+```bash
+docker pull ghcr.io/voidnet-stack/chiaki-ng-web-docker:latest
+
+docker create --name chiaki-source \
+  ghcr.io/voidnet-stack/chiaki-ng-web-docker:latest
+
+docker cp chiaki-source:/usr/share/chiaki/source.tar.gz .
+
+docker rm chiaki-source
+```
+
+The archive also includes `packaging/UPSTREAM_REVISION`,
+which identifies the upstream commit used for compilation.
+
+The same source retrieval method applies to commit-specific
+container image tags.
+
 ## Licence
 
 This project is licensed under the GNU Affero General

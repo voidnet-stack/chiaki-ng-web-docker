@@ -1,4 +1,4 @@
-name: Docker Build and Test
+name: Docker Build, Test and Publish
 
 on:
   push:
@@ -14,6 +14,14 @@ on:
 
 permissions:
   contents: read
+  packages: write
+
+concurrency:
+  group: chiaki-docker-publish
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/voidnet-stack/chiaki-ng-web-docker
 
 jobs:
   build-and-test:
@@ -106,3 +114,38 @@ jobs:
       - name: Remove test container
         if: always()
         run: docker rm -f chiaki-test || true
+
+      - name: Authenticate with GHCR
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "${{ github.actor }}" \
+            --password-stdin
+
+      - name: Tag validated Docker image
+        if: success() && github.ref == 'refs/heads/main'
+        run: |
+          docker tag chiaki-ng-web:test \
+            "${IMAGE_NAME}:latest"
+
+          docker tag chiaki-ng-web:test \
+            "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+
+      - name: Publish Docker image
+        if: success() && github.ref == 'refs/heads/main'
+        run: |
+          docker push "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+          docker push "${IMAGE_NAME}:latest"
+
+      - name: Publication summary
+        if: success() && github.ref == 'refs/heads/main'
+        run: |
+          echo "## Published Docker images" >> "$GITHUB_STEP_SUMMARY"
+          echo "- ${IMAGE_NAME}:latest" >> "$GITHUB_STEP_SUMMARY"
+          echo "- ${IMAGE_NAME}:sha-${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io || true
