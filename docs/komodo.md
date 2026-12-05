@@ -10,7 +10,7 @@ Keep private hostnames, credentials and stack files in your private
 deployment repository. Preserve the existing Traefik labels, networks,
 authentication settings, database volume and other environment values.
 
-In `stacks/chiaki/compose.yml`, add this under the Chiaki service's existing
+In your existing Chiaki Compose file, add this under the service's existing
 `environment` mapping:
 
 ```yaml
@@ -39,7 +39,8 @@ separate instance or remain on upstream mode.
    stopped, or use an SQLite-consistent backup method. Record the current
    Compose configuration and image digest. Do not remove the volume.
 2. Review the private repository diff. In Komodo retain run directory
-   `stacks/chiaki` and file path `compose.yml` (not `compose.yaml`).
+   `stacks/chiaki` and the existing filename. For `compose.yaml`, an empty
+   file-path list uses that default; for `compose.yml`, specify it explicitly.
 3. Validate the Compose configuration with its required environment values
    available. Pull the reviewed image only after publication is approved.
 4. Redeploy the Chiaki service after review. Other services need no change.
