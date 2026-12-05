@@ -21,6 +21,7 @@ dependencies manually.
 - SQLite database with persistent Docker storage
 - Reverse proxy compatibility
 - No external database required
+- Optional direct LAN console allowlist for self-hosted deployments
 
 ## Architecture
 
@@ -40,9 +41,6 @@ flowchart LR
 - HTTPS when accessing the application remotely
 
 ## Installation
-
-> Container image publication is currently in development.
-> The following instructions apply once the image is available.
 
 Clone this repository:
 
@@ -93,12 +91,36 @@ http://localhost:8080
 | `CHIAKI_ADMIN_PASSWORD` | Required | Administrator password |
 | `CHIAKI_SESSION_SECRET` | Required | Secure session secret |
 | `CHIAKI_PUBLIC_ORIGIN` | `http://localhost:8080` | External application URL |
+| `CHIAKI_DIRECT_LAN_HOSTS` | Empty | Optional comma-separated RFC1918 console IPv4 addresses; enables restricted direct LAN mode |
 
 Authentication is enabled by default, and public account
 registration is disabled.
 
 Additional application settings are documented in the
 [upstream configuration](https://github.com/CSystem77/Chiaki-NG-Web/blob/main/.env.example).
+
+### Direct LAN consoles
+
+For a server that can route to its consoles, an image built with this patch
+can register and stream directly without a Home Proxy. For example:
+
+```dotenv
+CHIAKI_DIRECT_LAN_HOSTS=192.168.1.50
+```
+
+Use the console's exact IPv4 address in the add-console form, run its port
+test, then enter the console's Remote Play link PIN and your account ID.
+The allowlist applies to all users of this instance. It permits TCP 9295
+and UDP 987, 9295, 9296, 9297 and 9302 only, to those addresses. DNS names,
+ranges, broadcast and multicast relay traffic are rejected. Nonempty
+configuration disables Home Proxy forwarding and WAN relay, even if
+`CHIAKI_RELAY_ALLOW_WAN=true`.
+
+Empty or unset configuration keeps the original upstream behaviour,
+including its broader private-network relay permissions. This feature is
+specific to this packaging repository; existing images need rebuilding.
+See [policy and validation details](docs/direct-lan.md) and
+[private Komodo deployment guidance](docs/komodo.md).
 
 ## Reverse Proxy
 
@@ -143,14 +165,17 @@ The container must be able to communicate with your console.
 
 | Port | Protocol | Purpose |
 | --- | --- | --- |
-| 9295 | TCP | Remote Play session |
+| 9295 | TCP and UDP | Registration search and Remote Play session |
 | 9296–9297 | UDP | Remote Play media |
 | 987 | UDP | PS4 discovery |
 | 9302 | UDP | PS5 discovery |
 
 Automatic console discovery may not work across Docker
 bridge networks or routed VLANs. In this case, add your
-console manually using its IPv4 address.
+console manually using its IPv4 address. With this build, configure
+`CHIAKI_DIRECT_LAN_HOSTS` first to enable direct registration. Broadcast
+discovery is deliberately blocked in direct LAN mode; unicast discovery
+and wakeup packets are permitted to listed consoles only.
 
 These console-side ports do not normally need to be
 forwarded from the Internet when the container can
@@ -174,7 +199,7 @@ as it may contain sensitive console registration data.
 
 ## Updating
 
-Once container images are published, update using:
+After reviewing the desired image version, update using:
 
 ```bash
 docker compose pull
@@ -196,13 +221,33 @@ The multi-stage Dockerfile compiles the upstream application
 using Emscripten and packages the resulting WebAssembly
 application with a Node.js runtime.
 
+It applies `patches/0001-direct-lan-allowlist.patch` before the build,
+including the UI copied by CMake. The patch is reviewed against upstream
+`70669b47a16376768001db229e3e8c3baf3e5238`; another revision fails the build
+until the revision check and patch have been reviewed together.
+
+To run the policy, proxy runtime and registration-form checks with Node.js
+22 or 24 (without building WebAssembly):
+
+```bash
+git clone https://github.com/CSystem77/Chiaki-NG-Web.git ../chiaki-upstream
+git -C ../chiaki-upstream checkout --detach 70669b47a16376768001db229e3e8c3baf3e5238
+node scripts/test.mjs --source ../chiaki-upstream --apply
+```
+
+Apply once to a clean checkout. Omit `--apply` for subsequent test runs.
+Pull requests run these tests plus the image build, native container
+TCP/UDP checks, WebAssembly validation and source-archive checks. Publication
+remains restricted to successful runs on `main`.
+
 ## Project Status
 
 This is an independent packaging project.
 
-Initial Docker builds and HTTP runtime validation have
-been completed. Console connectivity, streaming performance
-and automated container publication are still being tested.
+Direct LAN registration and streaming support is implemented by the
+packaging patch. Automated tests use console transport fixtures; successful
+pairing with a physical console and sustained gameplay still require
+deployment validation. See [the validation boundaries](docs/direct-lan.md#validation).
 
 ## Upstream Projects
 
@@ -242,6 +287,14 @@ docker rm chiaki-source
 
 The archive also includes `packaging/UPSTREAM_REVISION`,
 which identifies the upstream commit used for compilation.
+
+`app/` contains the patched application and build output. `packaging/`
+also includes the patch, tests, documentation, Compose example and CI
+workflow. Extract the archive and build from `packaging/` to reproduce the
+Docker recipe (network access is needed for base images and dependencies).
+The archived `app/` tree includes the checked-out upstream submodules and
+the source as modified by the build. It can also be built with the archived
+`app/scripts/build-wasm.sh` in an Emscripten environment.
 
 The same source retrieval method applies to commit-specific
 container image tags.

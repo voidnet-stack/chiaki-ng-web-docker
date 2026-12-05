@@ -8,24 +8,64 @@ on:
       - Dockerfile
       - LICENSE
       - NOTICE.md
+      - README.md
+      - compose.yml
+      - .env.example
+      - .gitattributes
+      - .dockerignore
+      - patches/**
+      - scripts/**
+      - tests/**
+      - docs/**
       - .github/workflows/docker-publish.yml
+
+  pull_request:
 
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: chiaki-docker-publish
+  group: chiaki-docker-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   IMAGE_NAME: ghcr.io/voidnet-stack/chiaki-ng-web-docker
 
 jobs:
-  build-and-test:
+  policy-and-runtime:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - name: Checkout packaging
+        uses: actions/checkout@v4
+        with:
+          path: packaging
+
+      - name: Checkout exact upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: CSystem77/Chiaki-NG-Web
+          ref: 70669b47a16376768001db229e3e8c3baf3e5238
+          path: upstream
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Apply reviewed patch and test policy and server runtime
+        run: node packaging/scripts/test.mjs --source upstream --apply
+
+  build-and-test:
+    needs: policy-and-runtime
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout repository
@@ -33,6 +73,11 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Set up validation runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Build Docker image
         uses: docker/build-push-action@v6
@@ -44,6 +89,51 @@ jobs:
           tags: chiaki-ng-web:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Test the packaged proxy on the image Node.js runtime
+        run: |
+          docker run --rm -v "$PWD:/packaging:ro" chiaki-ng-web:test \
+            node /packaging/scripts/test.mjs --source /app
+
+      - name: Test production sockets on an isolated container network
+        run: |
+          docker network create --internal --subnet 172.30.250.0/24 chiaki-lan-test
+          for address in 230 231; do
+            docker run -d --name "chiaki-console-$address" \
+              --network chiaki-lan-test --ip "172.30.250.$address" \
+              -v "$PWD:/packaging:ro" chiaki-ng-web:test \
+              node /packaging/tests/container-smoke.mjs console
+          done
+          docker run -d --name chiaki-lan --network chiaki-lan-test \
+            -e CHIAKI_AUTH_ENABLED=false \
+            -e CHIAKI_DIRECT_LAN_HOSTS=172.30.250.230 \
+            -e CHIAKI_RELAY_ALLOW_WAN=true chiaki-ng-web:test
+          docker run --rm --network chiaki-lan-test \
+            -v "$PWD:/packaging:ro" chiaki-ng-web:test \
+            node --input-type=module -e '
+              for (const url of ["http://chiaki-lan:8080/api/meta", "http://172.30.250.230:8081", "http://172.30.250.231:8081"]) {
+                let ready = false;
+                for (let i = 0; i < 40; i++) {
+                  try { if ((await fetch(url)).ok) { ready = true; break; } } catch {}
+                  await new Promise(resolve => setTimeout(resolve, 250));
+                }
+                if (!ready) throw new Error(`Not ready: ${url}`);
+              }'
+          docker run --rm --network chiaki-lan-test \
+            -v "$PWD:/packaging:ro" chiaki-ng-web:test \
+            node /packaging/tests/container-smoke.mjs probe \
+              http://chiaki-lan:8080 172.30.250.230 172.30.250.231
+
+      - name: Reject invalid allowlist at container startup
+        run: |
+          set +e
+          timeout 15s docker run --name chiaki-invalid \
+            -e CHIAKI_DIRECT_LAN_HOSTS=10.0.0.0/8 chiaki-ng-web:test > invalid-startup.log 2>&1
+          status=$?
+          set -e
+          cat invalid-startup.log
+          test "$status" -eq 1
+          grep -q CHIAKI_DIRECT_LAN_HOSTS invalid-startup.log
 
       - name: Start test container
         run: |
@@ -84,6 +174,8 @@ jobs:
 
           grep -iq '^Content-Type: application/wasm' wasm-headers.txt
           test -s chiaki.wasm
+          node --input-type=module -e \
+            'import fs from "node:fs"; await WebAssembly.compile(fs.readFileSync("chiaki.wasm"));'
 
       - name: Validate corresponding source archive
         run: |
@@ -101,6 +193,12 @@ jobs:
           grep -Fx 'packaging/Dockerfile' source-files.txt
           grep -Fx 'packaging/UPSTREAM_REVISION' source-files.txt
 
+          mkdir extracted-source runtime-proxy runtime-www
+          tar -xzf chiaki-source.tar.gz -C extracted-source
+          docker cp chiaki-test:/app/wasm/proxy/. runtime-proxy/
+          docker cp chiaki-test:/app/wasm/www/. runtime-www/
+          node scripts/verify-archive.mjs extracted-source runtime-proxy runtime-www
+
           echo "Source archive size:"
           du -h chiaki-source.tar.gz
 
@@ -109,14 +207,19 @@ jobs:
 
       - name: Display container logs
         if: always()
-        run: docker logs chiaki-test || true
+        run: |
+          for container in chiaki-test chiaki-lan chiaki-invalid chiaki-console-230 chiaki-console-231; do
+            docker logs "$container" || true
+          done
 
       - name: Remove test container
         if: always()
-        run: docker rm -f chiaki-test || true
+        run: |
+          docker rm -f chiaki-test chiaki-lan chiaki-invalid chiaki-console-230 chiaki-console-231 || true
+          docker network rm chiaki-lan-test || true
 
       - name: Authenticate with GHCR
-        if: success() && github.ref == 'refs/heads/main'
+        if: success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -125,7 +228,7 @@ jobs:
             --password-stdin
 
       - name: Tag validated Docker image
-        if: success() && github.ref == 'refs/heads/main'
+        if: success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           docker tag chiaki-ng-web:test \
             "${IMAGE_NAME}:latest"
@@ -134,13 +237,13 @@ jobs:
             "${IMAGE_NAME}:sha-${GITHUB_SHA}"
 
       - name: Publish Docker image
-        if: success() && github.ref == 'refs/heads/main'
+        if: success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           docker push "${IMAGE_NAME}:sha-${GITHUB_SHA}"
           docker push "${IMAGE_NAME}:latest"
 
       - name: Publication summary
-        if: success() && github.ref == 'refs/heads/main'
+        if: success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           echo "## Published Docker images" >> "$GITHUB_STEP_SUMMARY"
           echo "- ${IMAGE_NAME}:latest" >> "$GITHUB_STEP_SUMMARY"

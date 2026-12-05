@@ -30,3 +30,14 @@ or Sony Interactive Entertainment.
 
 Docker packaging and deployment configuration are
 maintained by voidnet-stack.
+
+## Packaging Modifications
+
+This build applies patches/0001-direct-lan-allowlist.patch to upstream
+revision 70669b47a16376768001db229e3e8c3baf3e5238 before compilation.
+It adds an opt-in direct LAN console policy to the proxy and includes
+the policy module in the WebAssembly build output. The policy is a
+voidnet-stack packaging feature, not an upstream environment option.
+
+The corresponding source archive contains both the modified application
+and the patch, tests, documentation and Docker build instructions.

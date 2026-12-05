@@ -1,0 +1,255 @@
+diff --git a/wasm/CMakeLists.txt b/wasm/CMakeLists.txt
+index c87f184..5696444 100644
+--- a/wasm/CMakeLists.txt
++++ b/wasm/CMakeLists.txt
+@@ -69,6 +69,7 @@ add_custom_command(TARGET chiaki-wasm POST_BUILD
+ 		"${CMAKE_CURRENT_SOURCE_DIR}/proxy/env.mjs"
+ 		"${CMAKE_CURRENT_SOURCE_DIR}/proxy/store.mjs"
+ 		"${CMAKE_CURRENT_SOURCE_DIR}/proxy/share.mjs"
++		"${CMAKE_CURRENT_SOURCE_DIR}/proxy/direct-lan.mjs"
+ 		"${CMAKE_CURRENT_BINARY_DIR}"
+ 	COMMAND "${CMAKE_COMMAND}" -E copy_directory
+ 		"${CMAKE_CURRENT_SOURCE_DIR}/proxy/certs"
+diff --git a/wasm/proxy/direct-lan.mjs b/wasm/proxy/direct-lan.mjs
+new file mode 100644
+index 0000000..64396d4
+--- /dev/null
++++ b/wasm/proxy/direct-lan.mjs
+@@ -0,0 +1,28 @@
++import net from "node:net";
++
++// Packaging-specific policy. Never resolve names or accept ranges/alternate IP
++// spellings: the administrator authorises individual console IPv4 addresses.
++export function createDirectLanPolicy(raw) {
++	const value = String(raw ?? "").trim();
++	const hosts = new Set();
++	if (value) {
++		for (const entry of value.split(",")) {
++			const host = entry.trim();
++			const [a, b, , d] = host.split(".").map(Number);
++			const privateIp = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
++			// Conservatively exclude common network/broadcast suffixes too.
++			if (!net.isIPv4(host) || !privateIp || d === 0 || d === 255)
++				throw new Error("CHIAKI_DIRECT_LAN_HOSTS must contain only comma-separated RFC1918 IPv4 console addresses (last octet 1-254)");
++			hosts.add(host);
++		}
++	}
++	const tcp = new Set([9295]);
++	const udp = new Set([987, 9295, 9296, 9297, 9302]);
++	return Object.freeze({
++		enabled: hosts.size > 0,
++		count: hosts.size,
++		allowsHost: (host) => typeof host === "string" && hosts.has(host),
++		allows: (host, port, protocol) => hosts.has(host) && Number.isInteger(port) &&
++			(protocol === "tcp" ? tcp.has(port) : protocol === "udp" && udp.has(port))
++	});
++}
+diff --git a/wasm/proxy/server.mjs b/wasm/proxy/server.mjs
+index 0fa312f..9204921 100644
+--- a/wasm/proxy/server.mjs
++++ b/wasm/proxy/server.mjs
+@@ -14,9 +14,11 @@ import zlib from "node:zlib";
+ import { loadEnv } from "./env.mjs";
+ import { openStore } from "./store.mjs";
+ import { createShareHub } from "./share.mjs";
++import { createDirectLanPolicy } from "./direct-lan.mjs";
+ 
+ const __dirname = path.dirname(fileURLToPath(import.meta.url));
+ const cfg = loadEnv();
++const directLan = createDirectLanPolicy(process.env.CHIAKI_DIRECT_LAN_HOSTS);
+ const store = openStore(cfg);
+ const PORT = cfg.port;
+ const ROOT = process.env.CHIAKI_WASM_ROOT || (
+@@ -265,6 +267,8 @@ class PosixBridge {
+ 	async handle(buf) {
+ 		if (buf.length < HDR) return;
+ 		const h = readHdr(buf);
++		if (directLan.enabled && buf.length !== HDR + h.len)
++			return this.reply(h, -1, 22);
+ 		const payload = buf.subarray(HDR, HDR + h.len);
+ 		try {
+ 			await this.dispatch(h, payload);
+@@ -292,6 +296,7 @@ class PosixBridge {
+ 
+ 	attachUdp(fd, rec) {
+ 		rec.udp.on("message", (msg, rinfo) => {
++			if (directLan.enabled && !directLan.allows(rinfo.address, rinfo.port, "udp")) return;
+ 			this.pushData(fd, rinfo.port, ipToInt(rinfo.address), msg);
+ 		});
+ 		rec.udp.on("error", (err) => {
+@@ -325,6 +330,8 @@ class PosixBridge {
+ 
+ 	opSocket(h) {
+ 		const type = h.b;
++		if (directLan.enabled && (h.a !== 2 || this.socks.has(h.fd)))
++			return this.reply(h, -1, 22);
+ 		if (type === SOCK_DGRAM) {
+ 			this.ensureUdp(h.fd);
+ 			if (h.id) this.reply(h, 0);
+@@ -347,6 +354,8 @@ class PosixBridge {
+ 	}
+ 
+ 	opBind(h) {
++		if (directLan.enabled && this.socks.get(h.fd)?.type === SOCK_STREAM)
++			return this.reply(h, -1, 22);
+ 		const rec = this.ensureUdp(h.fd);
+ 		if (rec.boundPort) {
+ 			if (h.id) this.reply(h, 0);
+@@ -393,12 +402,21 @@ class PosixBridge {
+ 		if (!rec) rec = this.ensureUdp(h.fd);
+ 		const port = h.b;
+ 		const ip = intToIp(h.c >>> 0);
+-		rec.remotePort = port;
+-		rec.remoteAddr = ip;
+-		if (!isRelayAllowed(ip, port)) {
+-			if (h.id) this.reply(h, -1, 13);
++		// Preserve upstream's peer bookkeeping when this feature is off.
++		if (!directLan.enabled) {
++			rec.remotePort = port;
++			rec.remoteAddr = ip;
++		}
++		if (!isRelayAllowed(ip, port, rec.udp ? "udp" : "tcp")) {
++			// Also notify nonblocking WASM connects (request id zero).
++			if (h.id || directLan.enabled) this.reply(h, -1, 13);
++			if (directLan.enabled && !rec.udp)
++				this.send(encode(T.PUSH_ERROR, 0, h.fd, 0, 0, 0, null));
+ 			return;
+ 		}
++		if (directLan.enabled && rec.tcp) return this.reply(h, -1, 106);
++		rec.remotePort = port;
++		rec.remoteAddr = ip;
+ 		if (rec.udp) {
+ 			if (h.id) this.reply(h, 0);
+ 			return;
+@@ -424,8 +442,12 @@ class PosixBridge {
+ 		if (rec.udp) {
+ 			const port = h.b || rec.remotePort;
+ 			const ip = h.c ? intToIp(h.c >>> 0) : rec.remoteAddr;
+-			if (isRelayAllowed(ip, port)) rec.udp.send(payload, port, ip);
++			if (directLan.enabled && !directLan.allows(ip, port, "udp"))
++				return this.reply(h, -1, 13);
++			if (isRelayAllowed(ip, port, "udp")) rec.udp.send(payload, port, ip);
+ 		} else if (rec.tcp) {
++			if (directLan.enabled && (!directLan.allows(rec.remoteAddr, rec.remotePort, "tcp") || h.b || h.c))
++				return this.reply(h, -1, 13);
+ 			rec.tcp.write(payload);
+ 		}
+ 		if (h.id) this.reply(h, payload.length);
+@@ -460,6 +482,14 @@ class PosixBridge {
+ 
+ 	async opGetaddrinfo(h, payload) {
+ 		const host = payload.toString("utf8").replace(/\0+$/, "");
++		if (directLan.enabled) {
++			// No DNS lookups, including aliases resolving to an allowed IP.
++			if (!directLan.allowsHost(host)) return this.reply(h, -1, 13);
++			const ip = ipToInt(host);
++			const buf = Buffer.alloc(4);
++			buf.writeUInt32LE(ip, 0);
++			return this.reply(h, ip, 0, 0, buf);
++		}
+ 		try {
+ 			const r = await dns.lookup(host, { family: 4 });
+ 			if (!isRelayAllowed(r.address)) {
+@@ -726,6 +756,7 @@ class HomeAgents {
+ 	}
+ 
+ 	pipePosix(user, socket) {
++		if (directLan.enabled) return false;
+ 		const rec = this.byUser.get(user.id);
+ 		if (!rec || !rec.approved) return false;
+ 		const sid = this.nextSid++;
+@@ -947,7 +978,9 @@ function isPrivateIpv4(ip) {
+ 
+ const RELAY_PORTS = new Set([987, 9295, 9296, 9297, 9302]);
+ 
+-function isRelayAllowed(ip, port) {
++function isRelayAllowed(ip, port, protocol) {
++	if (directLan.enabled)
++		return port == null ? directLan.allowsHost(ip) : directLan.allows(ip, port, protocol);
+ 	const s = String(ip || "").trim();
+ 	if (s === "255.255.255.255") return true;
+ 	if (isPrivateIpv4(s)) return true;
+@@ -1071,6 +1104,12 @@ function userOwnsHost(user, host) {
+ }
+ 
+ async function runPortCheck(host, user, allowPrivate = false) {
++	if (directLan.enabled) {
++		if (!directLan.allows(host, 9295, "tcp"))
++			return { error: "direct_lan_denied", ports: [], via: "lan", directLan: true };
++		const status = await checkTcpPort(host, 9295, 2000);
++		return { ports: [{ port: 9295, proto: "tcp", role: "session", status }], via: "lan", directLan: true };
++	}
+ 	if (user && homeAgents.online(user.id))
+ 		return homeAgents.portCheck(user.id, host, 9295, 3500);
+ 	const privateTarget = isPrivateIpv4(host);
+@@ -1499,6 +1538,12 @@ function attachUpgrade(server) {
+ 			return;
+ 		}
+ 		if (isHomeAgentUpgrade(req)) {
++			// Agent traffic is otherwise forwarded opaquely. Do not let it
++			// bypass the console policy; this mode always uses the local bridge.
++			if (directLan.enabled) {
++				socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
++				return;
++			}
+ 			const user = cfg.authEnabled
+ 				? store.userBySession(readCookie(req, "chiaki_sid"))
+ 				: store.ensureLocalUser();
+@@ -1610,6 +1655,7 @@ export async function startServers() {
+ 	console.log(`Binaire WASM: ${ROOT}`);
+ 	console.log(`SQLite: ${cfg.dbPath}`);
+ 	console.log(`Auth: ${cfg.authEnabled ? "activée" : "désactivée"}`);
++	console.log(`Direct LAN allowlist: ${directLan.enabled ? `${directLan.count} console(s); Home Proxy and WAN relay disabled` : "disabled (upstream policy)"}`);
+ 	console.log(`Découverte LAN: ${cfg.discoveryEnabled ? "activée" : "désactivée"}`);
+ 	console.log(`Pause mot-clé: ${cfg.shareKeywordPause ? "activée" : "désactivée"}`);
+ 	console.log("COOP/COEP activés (SharedArrayBuffer / pthreads).");
+diff --git a/wasm/www/app.js b/wasm/www/app.js
+index a390921..fcc19a1 100644
+--- a/wasm/www/app.js
++++ b/wasm/www/app.js
+@@ -5957,6 +5957,10 @@ async function testAddHostPorts() {
+ 			timeoutMs: 12000
+ 		});
+ 		if (typeof body?.ipv4 === "string" && body.ipv4) cloud.ipv4 = body.ipv4;
++		if (body.error === "direct_lan_denied") {
++			out.innerHTML = `<p class="portcheck-sum bad">${escapeHtml(t("add.portcheckDeniedLan"))}</p>`;
++			return;
++		}
+ 		if (body.error === "need_home_proxy" || body.error === "home_proxy_pending") {
+ 			out.innerHTML = `<p class="portcheck-sum bad">${escapeHtml(t(body.error === "home_proxy_pending" ? "add.portcheckNeedApprove" : "add.portcheckNeedHome"))}</p>`;
+ 			return;
+@@ -5971,7 +5975,7 @@ async function testAddHostPorts() {
+ 		const sumClass = tcpOk ? "ok" : "bad";
+ 		const sum = tcpOk
+ 			? t(viaHome ? "add.portcheckOkHome" : "add.portcheckOk")
+-			: t(viaHome ? "add.portcheckWarnHome" : "add.portcheckWarn");
++			: t(viaHome ? "add.portcheckWarnHome" : body.directLan ? "add.portcheckWarnLan" : "add.portcheckWarn");
+ 		out.innerHTML = `<p class="portcheck-sum ${sumClass}">${escapeHtml(sum)}</p>`;
+ 		if (tcpOk) {
+ 			addPortcheckOk = true;
+diff --git a/wasm/www/i18n/en.json b/wasm/www/i18n/en.json
+index 80dcb70..22652c8 100644
+--- a/wasm/www/i18n/en.json
++++ b/wasm/www/i18n/en.json
+@@ -266,6 +266,8 @@
+ 	"add.portcheckNeed": "Enter an IPv4 address.",
+ 	"add.portcheckBad": "Invalid IPv4 address.",
+ 	"add.portcheckFail": "Could not test the port.",
++	"add.portcheckDeniedLan": "This console IP is not in the administrator's direct LAN allowlist.",
++	"add.portcheckWarnLan": "The console is not reachable directly from the server on TCP 9295. Check its power state, Remote Play setting and LAN route.",
+ 	"add.portcheckNeedHome": "This LAN address is only reachable via Chiaki Home Proxy. Run it on the PC next to the console, sign in with this account, then click Approve.",
+ 	"add.portcheckNeedApprove": "Approve the Chiaki Home Proxy connection first, then test again.",
+ 	"add.portOpen": "open",
+diff --git a/wasm/www/i18n/fr.json b/wasm/www/i18n/fr.json
+index 677737e..a0d20d8 100644
+--- a/wasm/www/i18n/fr.json
++++ b/wasm/www/i18n/fr.json
+@@ -266,6 +266,8 @@
+ 	"add.portcheckNeed": "Saisissez une adresse IPv4.",
+ 	"add.portcheckBad": "Adresse IPv4 invalide.",
+ 	"add.portcheckFail": "Impossible de tester le port.",
++	"add.portcheckDeniedLan": "Cette adresse IP ne figure pas dans la liste des consoles LAN autorisées par l’administrateur.",
++	"add.portcheckWarnLan": "La console n’est pas joignable directement depuis le serveur sur TCP 9295. Vérifiez son état, la Lecture à distance et le routage LAN.",
+ 	"add.portcheckNeedHome": "Cette IP locale n’est joignable que via Chiaki Home Proxy. Lancez-le sur le PC du salon, connectez-vous avec ce compte, puis cliquez sur Approuver.",
+ 	"add.portcheckNeedApprove": "Approuvez d’abord la connexion Chiaki Home Proxy, puis relancez le test.",
+ 	"add.portOpen": "ouvert",

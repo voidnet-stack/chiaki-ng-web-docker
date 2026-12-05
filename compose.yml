@@ -24,6 +24,7 @@ services:
       CHIAKI_TRUST_PROXY: auto
       CHIAKI_DISCOVERY_ENABLED: "true"
       CHIAKI_RELAY_ALLOW_WAN: "false"
+      CHIAKI_DIRECT_LAN_HOSTS: ${CHIAKI_DIRECT_LAN_HOSTS:-}
 
     volumes:
       - chiaki-data:/data

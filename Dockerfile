@@ -23,11 +23,21 @@ RUN git clone \
     && git checkout "${CHIAKI_REF}" \
     && git submodule update --init --recursive
 
+# Review the patch against this exact revision before changing CHIAKI_REF.
+COPY patches/ /packaging/patches/
+RUN test "$(git rev-parse HEAD)" = "70669b47a16376768001db229e3e8c3baf3e5238" \
+    && git apply --check --whitespace=error-all /packaging/patches/0001-direct-lan-allowlist.patch \
+    && git apply --whitespace=error-all /packaging/patches/0001-direct-lan-allowlist.patch
+
 RUN chmod +x scripts/build-wasm.sh \
     && ./scripts/build-wasm.sh
 
 # Package corresponding source and build instructions
-COPY Dockerfile LICENSE NOTICE.md /packaging/
+COPY Dockerfile LICENSE NOTICE.md README.md compose.yml .env.example .gitattributes .dockerignore /packaging/
+COPY scripts/ /packaging/scripts/
+COPY tests/ /packaging/tests/
+COPY docs/ /packaging/docs/
+COPY .github/ /packaging/.github/
 
 RUN printf '%s\n' "${CHIAKI_REF}" > /packaging/UPSTREAM_REVISION \
     && tar \
